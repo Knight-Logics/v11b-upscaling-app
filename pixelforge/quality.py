@@ -5,13 +5,26 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .media import MediaProperties
+from .onnx_upscale import RESTORE_CATALOG
 
 
 PRECISION_SAFE_MODELS = frozenset({"span-photo-x4", "span-modern-animation-x2"})
 
 
+def is_precision_safe(model_key: str) -> bool:
+    """FP32 DirectML models fed 16-bit samples (SPAN RGB48 path and every fidelity restore graph)."""
+    return model_key in PRECISION_SAFE_MODELS or model_key in RESTORE_CATALOG
+
+
 def precision_safe_model(content_name: str) -> tuple[str, int]:
     """Choose a bundled FP32/DirectML model that preserves 10/16-bit samples."""
+    preferred = {
+        "animation": "restore-anime-x4",
+        "live": "restore-general-x4",
+        "restore": "restore-general-x4",
+    }.get(content_name, "restore-general-x4")
+    if preferred in RESTORE_CATALOG:
+        return preferred, RESTORE_CATALOG[preferred].scale
     if content_name == "animation":
         return "span-modern-animation-x2", 2
     return "span-photo-x4", 4
@@ -49,13 +62,16 @@ def assess_quality(
     safe_model: str | None = None
     safe_scale: int | None = None
 
-    if (source.is_hdr or source.is_high_bit_depth) and model_key not in PRECISION_SAFE_MODELS:
+    if (source.is_hdr or source.is_high_bit_depth) and not is_precision_safe(model_key):
         safe_model, safe_scale = precision_safe_model(content_name)
         notices.append(
             "HDR/10-bit precision guard will use the FP32 DirectML path instead of an 8-bit NCNN engine."
         )
     if source.is_interlaced:
-        notices.append("Interlaced source detected; automatic BWDIF correction is recommended.")
+        notices.append(
+            "Interlaced source detected; automatic motion-compensated field reconstruction will remove combing "
+            "(BWDIF fallback if OpenCV is unavailable)."
+        )
 
     factor = output_enlargement_factor(source.width, source.height, target_width, target_height)
     extreme = factor > 4.05

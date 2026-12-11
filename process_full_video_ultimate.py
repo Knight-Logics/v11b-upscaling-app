@@ -90,6 +90,22 @@ if PIL_AVAILABLE:
 
 MODEL_DETAILS = [
     (
+        "restore-general-x4",
+        "restore-general-x4 (Fidelity Restore 4x — people/camera, compression-aware, recommended)",
+    ),
+    (
+        "restore-natural-x4",
+        "restore-natural-x4 (Fidelity Restore 4x — keeps natural grain, max detail)",
+    ),
+    (
+        "restore-strong-x4",
+        "restore-strong-x4 (Fidelity Restore 4x — old/heavily compressed sources)",
+    ),
+    (
+        "restore-anime-x4",
+        "restore-anime-x4 (Fidelity Restore 4x — anime, game captures, CG)",
+    ),
+    (
         "nvidia-rtx-vsr",
         "nvidia-rtx-vsr (NVIDIA RTX Video Super Resolution Ultra — optional pack)",
     ),
@@ -240,17 +256,35 @@ from pixelforge.engines import (  # noqa: E402
 )
 from pixelforge.onnx_upscale import (  # noqa: E402
     MODEL_CATALOG as ONNX_MODEL_CATALOG,
+    RESTORE_CATALOG,
     OnnxUpscaler,
+    RestoreUpscaler,
+    select_optimal_tile_size,
+)
+from pixelforge.fidelity import matrix_for as fidelity_matrix_for  # noqa: E402
+from pixelforge import deinterlace as mc_deinterlace  # noqa: E402
+from pixelforge.fidelity import yuv_to_rgb as fidelity_yuv_to_rgb  # noqa: E402
+from pixelforge.onnx_upscale import (  # noqa: E402
+    NVIDIA_FUSION_CHROMA_MIX,
+    NVIDIA_FUSION_DETAIL,
+    FusionHead,
+    nvidia_fusion_head_file,
+)
+from pixelforge.streaming import (  # noqa: E402
+    STREAM_PIPE_BUFSIZE,
+    run_streaming_pipeline,
 )
 from pixelforge.targets import OUTPUT_TARGETS, target_dimensions  # noqa: E402
 from pixelforge.media import (  # noqa: E402
     VIDEO_CODEC_OPTIONS,
     available_ffmpeg_encoders,
+    available_ffmpeg_hwaccels,
     color_metadata_args,
     deinterlace_filter,
     ensure_workspace_capacity,
     estimate_workspace_bytes,
     probe_media,
+    video_decode_hwaccel_args,
     video_encode_args,
 )
 from pixelforge.quality import assess_quality  # noqa: E402
@@ -260,12 +294,15 @@ from pixelforge.nvidia import (  # noqa: E402
     NvidiaHardware,
     NvidiaWorker,
     activate_nvidia_pack,
+    build_restore_worker_args,
+    build_vsr_worker_args,
     detect_nvidia_hardware,
     discover_nvidia_worker,
     download_nvidia_pack,
     frame_rate_choice,
     install_nvidia_pack,
     nvidia_worker_command,
+    nvidia_worker_supports_cuda_restore,
 )
 
 ENCODE_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]
@@ -284,7 +321,7 @@ RIFE_MODEL_OPTIONS   = [key for key, _label in RIFE_MODEL_DETAILS]
 RIFE_MODEL_KEY_TO_LABEL = {key: label for key, label in RIFE_MODEL_DETAILS}
 RIFE_MODEL_LABEL_TO_KEY = {label: key for key, label in RIFE_MODEL_DETAILS}
 TOKEN_PATTERN = re.compile(r"^(?:v11b[-_][A-Za-z0-9]{12,128}|v11b2\.[A-Za-z0-9_-]{10,600}\.[0-9a-f]{32})$")
-APP_VERSION = "1.0.22"
+APP_VERSION = "1.0.23"
 
 # ---------------------------------------------------------------------------
 # Legacy recovery token helpers (developer mode only)
@@ -1247,6 +1284,10 @@ class PipelineSettings:
     keep_intermediate: bool
     auto_deinterlace: bool = True
     nvidia_vsr_mode: str = "auto-standard"
+    # Fidelity restore detail strength; negative = the model's tested default.
+    restore_detail: float = -1.0
+    # Anchor NVIDIA RTX VSR output to the source tone/colour (fidelity head).
+    nvidia_fidelity: bool = True
 
 
 class PipelineRunner:
@@ -1573,13 +1614,74 @@ class PipelineRunner:
         duration = duration_override if duration_override is not None else cls.get_video_duration(video_path)
         return max(1, int(duration * fps))
 
+    def _interlace_plan(self, input_path: Path, media_props) -> dict[str, object]:
+        """Decide whether/how to deinterlace (flags + FFmpeg idet), cached per run.
+
+        Explicitly progressive streams are trusted.  Anything flagged interlaced,
+        or untagged, is measured with idet: flagged-but-progressive (PsF) material
+        is left alone, untagged interlaced material is caught, and the measured
+        field order wins over a wrong flag.
+        """
+        cached = getattr(self, "_interlace_cache", None)
+        if cached is not None:
+            return cached
+        plan: dict[str, object] = {"active": False, "tff": True, "mc": False, "reason": "progressive"}
+        if media_props is None or not self.settings.auto_deinterlace or self.is_image_input(input_path):
+            self._interlace_cache = plan
+            return plan
+        order = str(getattr(media_props, "field_order", "") or "").lower()
+        if order == "progressive":
+            self._interlace_cache = plan
+            return plan
+        verdict = None
+        try:
+            probe = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-nostats"] + self._trim_input_args()
+                + ["-i", str(input_path), "-map", "0:v:0", "-frames:v", "240", "-vf", "idet", "-f", "null", "-"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+                creationflags=_NO_WINDOW,
+            )
+            verdict = mc_deinterlace.classify_idet(mc_deinterlace.parse_idet(probe.stderr))
+        except Exception:
+            verdict = None
+        if verdict == "progressive":
+            plan["reason"] = f"flagged '{order or 'unknown'}' but idet measured progressive frames"
+        elif verdict in {"tff", "bff"}:
+            plan.update(active=True, tff=(verdict == "tff"), reason=f"idet measured {verdict.upper()}")
+        elif media_props.is_interlaced:
+            plan.update(active=True, tff=mc_deinterlace.is_top_field_first(order), reason=f"flagged {order}")
+        if plan["active"]:
+            plan["mc"] = mc_deinterlace.available()
+            if not plan["mc"]:
+                plan["reason"] = f"{plan['reason']}; OpenCV unavailable, using BWDIF"
+        self._interlace_cache = plan
+        return plan
+
+    def _interlace_aware_format(self, pix_fmt: str, extra: str = "") -> str:
+        """Pixel-format conversion that treats 4:2:0 chroma per field for MC deinterlacing."""
+        plan = getattr(self, "_interlace_cache", None) or {}
+        interl = "interl=1:" if plan.get("active") and plan.get("mc") else ""
+        options = f"{interl}{extra}".rstrip(":")
+        return f"scale={options},format={pix_fmt}" if options else f"format={pix_fmt}"
+
+    def _make_deinterlacer(self):
+        plan = getattr(self, "_interlace_cache", None) or {}
+        if plan.get("active") and plan.get("mc"):
+            return mc_deinterlace.FieldMCDeinterlacer(top_field_first=bool(plan.get("tff", True)))
+        return None
+
     def _build_pre_filter(self, media_props=None) -> str | None:
         filters: list[str] = []
-        if media_props is not None:
+        plan = getattr(self, "_interlace_cache", None)
+        if plan is not None:
+            if plan.get("active") and not plan.get("mc"):
+                parity = "tff" if plan.get("tff", True) else "bff"
+                filters.append(f"bwdif=mode=send_frame:parity={parity}:deint=all")
+        elif media_props is not None:
             interlace_filter = deinterlace_filter(media_props, self.settings.auto_deinterlace)
             if interlace_filter:
                 filters.append(interlace_filter)
-        if self.settings.denoise > 0:
+        if self.settings.denoise > 0 and not (plan or {}).get("mc"):
             value = f"{self.settings.denoise:.2f}"
             filters.append(f"hqdn3d={value}:{value}")
         if self.settings.enable_color:
@@ -1593,6 +1695,29 @@ class PipelineRunner:
                 )
             )
         return ",".join(filters) if filters else None
+
+    def _mc_deinterlace_directory(self, frames_dir: Path, deinterlacer) -> None:
+        """Rewrite extracted frames in place with motion-compensated field reconstruction."""
+        if not PIL_AVAILABLE:
+            return
+        import numpy as _np
+
+        frames = sorted(item for item in frames_dir.iterdir() if item.is_file()
+                        and item.suffix.lower() in {".png", ".jpg", ".jpeg"})
+        self.log(f"[INFO] Motion-compensated field reconstruction on {len(frames):,} extracted frames")
+        for index, path in enumerate(frames, start=1):
+            if self.stop_event.is_set():
+                raise RuntimeError("Canceled by user")
+            with Image.open(path) as image:
+                rgb = _np.asarray(image.convert("RGB"), dtype=_np.uint8)
+            fixed = deinterlacer.process(rgb.transpose(2, 0, 1)[[1, 0, 2]])[[1, 0, 2]].transpose(1, 2, 0)
+            result = Image.fromarray(_np.ascontiguousarray(fixed), mode="RGB")
+            if path.suffix.lower() == ".png":
+                result.save(path, format="PNG", compress_level=1)
+            else:
+                result.save(path, format="JPEG", quality=95, subsampling=0)
+            if index % 10 == 0 or index == len(frames):
+                self._set_stage_progress(1, index / max(1, len(frames)), stage_name="field reconstruction")
 
     def _build_post_filter(self) -> str | None:
         filters: list[str] = []
@@ -1630,11 +1755,27 @@ class PipelineRunner:
         """Run a modern ONNX model once per frame with one shared DirectML session."""
         if not PIL_AVAILABLE:
             raise RuntimeError("Pillow is required for the DirectML upscale engines")
-        model = ONNX_MODEL_CATALOG.get(model_key)
+        restore = RESTORE_CATALOG.get(model_key)
+        model = restore or ONNX_MODEL_CATALOG.get(model_key)
         if model is None:
             raise ValueError(f"Unknown ONNX model: {model_key}")
         model_path = _ONNX_MODELS_DIR / model.filename
-        runner = OnnxUpscaler(model_path, model.scale, tile_size=256, context=16)
+        if restore is not None:
+            restore_runner = RestoreUpscaler(model_path, restore.scale, tile_size=restore.tile_size, context=restore.context)
+            restore_detail = float(self.settings.restore_detail if self.settings.restore_detail >= 0 else restore.detail)
+
+            class _RestoreFrames:
+                provider = restore_runner.provider
+
+                @staticmethod
+                def upscale_image(image, cancel_event=None):
+                    return restore_runner.upscale_image(
+                        image, detail=restore_detail, chroma_mix=restore.chroma_mix, cancel_event=cancel_event
+                    )
+
+            runner = _RestoreFrames()
+        else:
+            runner = OnnxUpscaler(model_path, model.scale, tile_size=256, context=16)
         self.log(f"[INFO] ONNX provider: {runner.provider}")
         candidates = sorted(
             item for item in frames_in.iterdir()
@@ -1723,6 +1864,18 @@ class PipelineRunner:
             "auto-standard": "ultra",
         }.get(mode, mode if not mode.startswith(("denoise-", "deblur-")) else "ultra")
 
+    def _detect_vram_mb(self) -> int:
+        cached = getattr(self, "_cached_vram_mb", None)
+        if cached is not None:
+            return int(cached)
+        try:
+            hw = detect_nvidia_hardware()
+            vram = int(hw.vram_mb or 0)
+        except Exception:
+            vram = 0
+        self._cached_vram_mb = vram
+        return vram
+
     def _start_nvidia_worker(
         self,
         width: int,
@@ -1731,23 +1884,32 @@ class PipelineRunner:
         output_height: int,
         *,
         stderr,
+        fuse_head: Path | None = None,
+        matrix: str = "bt709",
+        detail: float = 1.0,
+        chroma_mix: float = 0.5,
     ) -> subprocess.Popen[bytes]:
         worker = self._resolve_nvidia_worker()
         quality = self._nvidia_quality_for_dimensions(width, height, output_width, output_height)
         command = nvidia_worker_command(
             worker,
-            [
-                "--width", str(width),
-                "--height", str(height),
-                "--output-width", str(output_width),
-                "--output-height", str(output_height),
-                "--quality", quality,
-            ],
+            build_vsr_worker_args(
+                width,
+                height,
+                output_width,
+                output_height,
+                quality,
+                fuse_head=fuse_head,
+                matrix=matrix,
+                detail=detail,
+                chroma_mix=chroma_mix,
+            ),
         )
         environment = os.environ.copy()
         environment.setdefault("PIXELFORGE_NVIDIA_CACHE", str(_PERSISTENT_DATA_DIR / "nvidia-cache"))
+        fusion_note = f" + in-worker fusion ({fuse_head.name})" if fuse_head is not None else ""
         self.log(
-            f"[INFO] NVIDIA RTX worker: {worker.source} | mode={quality} | "
+            f"[INFO] NVIDIA RTX worker: {worker.source} | mode={quality}{fusion_note} | "
             f"{width}x{height} -> {output_width}x{output_height}"
         )
         return subprocess.Popen(
@@ -1757,7 +1919,54 @@ class PipelineRunner:
             stderr=stderr,
             env=environment,
             creationflags=_NO_WINDOW,
-            bufsize=0,
+            bufsize=STREAM_PIPE_BUFSIZE,
+        )
+
+    def _start_cuda_restore_worker(
+        self,
+        *,
+        worker: NvidiaWorker,
+        model_path: Path,
+        width: int,
+        height: int,
+        scale: int,
+        matrix: str,
+        detail: float,
+        chroma_mix: float,
+        tile_size: int,
+        context: int,
+        high_bit: bool,
+        stderr,
+    ) -> subprocess.Popen[bytes]:
+        command = nvidia_worker_command(
+            worker,
+            build_restore_worker_args(
+                model_path,
+                width,
+                height,
+                scale=scale,
+                matrix=matrix,
+                detail=detail,
+                chroma_mix=chroma_mix,
+                tile_size=tile_size,
+                context=context,
+                high_bit=high_bit,
+            ),
+        )
+        environment = os.environ.copy()
+        environment.setdefault("PIXELFORGE_NVIDIA_CACHE", str(_PERSISTENT_DATA_DIR / "nvidia-cache"))
+        self.log(
+            f"[INFO] CUDA restore worker: {worker.source} | tile={tile_size} context={context} | "
+            f"{width}x{height} -> {width * scale}x{height * scale}"
+        )
+        return subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            env=environment,
+            creationflags=_NO_WINDOW,
+            bufsize=STREAM_PIPE_BUFSIZE,
         )
 
     def _upscale_nvidia_directory(
@@ -1851,14 +2060,22 @@ class PipelineRunner:
         post_filter: str | None,
         interpolation_enabled: bool,
     ) -> None:
-        """Decode -> AI worker -> final encoder with one frame resident at a time."""
+        """Decode -> AI worker -> final encoder with bounded 3-stage streaming."""
         uses_nvidia = model_key == NVIDIA_MODEL_KEY
         model = None if uses_nvidia else ONNX_MODEL_CATALOG[model_key]
-        runner = None if uses_nvidia else OnnxUpscaler(
-            _ONNX_MODELS_DIR / model.filename, model.scale, tile_size=256, context=16
-        )
-        if runner is not None:
-            self.log(f"[INFO] ONNX provider: {runner.provider}")
+        vram_mb = self._detect_vram_mb()
+        runner = None
+        if not uses_nvidia:
+            tile_override = str(os.environ.get("PIXELFORGE_TILE_SIZE", "")).strip()
+            tile_size = (
+                int(tile_override)
+                if tile_override.isdigit()
+                else select_optimal_tile_size(vram_mb, model.scale, "DmlExecutionProvider", default_tile=256)
+            )
+            runner = OnnxUpscaler(
+                _ONNX_MODELS_DIR / model.filename, model.scale, tile_size=tile_size, context=16
+            )
+            self.log(f"[INFO] ONNX provider: {runner.provider} | tile={runner.tile_size}")
 
         high_precision = bool(media_props.is_hdr or media_props.is_high_bit_depth)
         if uses_nvidia and high_precision:
@@ -1868,6 +2085,34 @@ class PipelineRunner:
             )
         raw_pix_fmt = "rgb48le" if high_precision else "rgb24"
         sample_dtype = None if runner is None else (runner.np.dtype("<u2") if high_precision else runner.np.uint8)
+        # NVIDIA RTX VSR + fidelity head: decode Y'CbCr, fuse inside CUDA worker when
+        # available (avoiding DirectML round-trip in the parent process), else parent FusionHead.
+        fusion_head = None
+        in_worker_fusion_head: Path | None = None
+        fusion_matrix = fidelity_matrix_for(media_props.color_space)
+        if uses_nvidia and self.settings.nvidia_fidelity and not high_precision:
+            nv_w, nv_h = self._nvidia_native_output_dimensions(int(media_props.width), int(media_props.height))
+            head_name = nvidia_fusion_head_file(int(media_props.width), int(media_props.height), nv_w, nv_h)
+            if head_name:
+                head_path = _ONNX_MODELS_DIR / head_name
+                worker_candidate = discover_nvidia_worker(_APP_DIR, _PERSISTENT_DATA_DIR)
+                if (
+                    head_path.is_file()
+                    and os.environ.get("PIXELFORGE_DISABLE_CUDA_RESTORE", "").strip() != "1"
+                    and nvidia_worker_supports_cuda_restore(worker_candidate)
+                ):
+                    in_worker_fusion_head = head_path
+                    self.log(f"[INFO] RTX fidelity head fused in-worker on CUDA (matrix={fusion_matrix}).")
+                else:
+                    try:
+                        fusion_head = FusionHead(head_path)
+                        self.log(f"[INFO] RTX fidelity head active ({fusion_head.provider}, matrix={fusion_matrix}).")
+                    except Exception as exc:  # pragma: no cover - optional quality stage
+                        self.log(f"[WARN] RTX fidelity head unavailable ({exc}); using plain RTX output.")
+                        fusion_head = None
+        uses_fusion = in_worker_fusion_head is not None or fusion_head is not None
+        decode_pix_fmt = "yuv444p" if uses_fusion else raw_pix_fmt
+        encode_pix_fmt = "yuv444p16le" if uses_fusion else raw_pix_fmt
         bytes_per_sample = 2 if high_precision else 1
         input_width = int(media_props.width)
         input_height = int(media_props.height)
@@ -1877,7 +2122,9 @@ class PipelineRunner:
             output_width = input_width * model.scale
             output_height = input_height * model.scale
         input_frame_bytes = input_width * input_height * 3 * bytes_per_sample
-        output_frame_bytes = output_width * output_height * 3 * bytes_per_sample
+        output_frame_bytes = (
+            output_width * output_height * 3 * (2 if in_worker_fusion_head is not None else bytes_per_sample)
+        )
 
         if high_precision:
             self.log(
@@ -1894,12 +2141,25 @@ class PipelineRunner:
         else:
             self.log("[INFO] SDR DirectML streaming path active: no decoded or enhanced frame directories.")
 
+        hwaccel_args = video_decode_hwaccel_args(
+            media_props,
+            available_ffmpeg_hwaccels(),
+            prefer_hardware=self.settings.prefer_hardware_encode,
+        )
         decode_command = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+        decode_command += hwaccel_args
         decode_command += self._trim_input_args()
         decode_command += ["-i", str(input_path), "-map", "0:v:0", "-vsync", "0"]
-        if pre_filter:
-            decode_command += ["-vf", pre_filter]
-        decode_command += ["-f", "rawvideo", "-pix_fmt", raw_pix_fmt, "pipe:1"]
+        deinterlacer = self._make_deinterlacer()
+        if uses_fusion:
+            decode_command += ["-vf", ",".join(
+                [f for f in [pre_filter, self._interlace_aware_format("yuv444p", "out_range=tv")] if f]
+            )]
+        elif pre_filter or deinterlacer is not None:
+            decode_command += ["-vf", ",".join(
+                [f for f in [pre_filter, self._interlace_aware_format(decode_pix_fmt) if deinterlacer else None] if f]
+            )]
+        decode_command += ["-f", "rawvideo", "-pix_fmt", decode_pix_fmt, "pipe:1"]
 
         suffix = output_path.suffix.lower()
         if suffix not in {".mp4", ".mkv", ".mov"}:
@@ -1926,7 +2186,11 @@ class PipelineRunner:
 
         encode_command = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "rawvideo", "-pixel_format", raw_pix_fmt,
+            "-f", "rawvideo", "-pixel_format", encode_pix_fmt,
+        ]
+        if uses_fusion:
+            encode_command += ["-color_range", "tv"]
+        encode_command += [
             "-video_size", f"{output_width}x{output_height}",
             "-framerate", f"{source_fps:.8f}", "-i", "pipe:0",
         ]
@@ -1974,7 +2238,7 @@ class PipelineRunner:
                 stdout=subprocess.DEVNULL,
                 stderr=encoded_log,
                 creationflags=_NO_WINDOW,
-                bufsize=0,
+                bufsize=STREAM_PIPE_BUFSIZE,
             )
             self.current_process = encoder
             if uses_nvidia:
@@ -1984,47 +2248,98 @@ class PipelineRunner:
                     output_width,
                     output_height,
                     stderr=ai_worker_log,
+                    fuse_head=in_worker_fusion_head,
+                    matrix=fusion_matrix,
+                    detail=NVIDIA_FUSION_DETAIL,
+                    chroma_mix=NVIDIA_FUSION_CHROMA_MIX,
                 )
             decoder = subprocess.Popen(
                 decode_command,
                 stdout=subprocess.PIPE,
                 stderr=decoded_log,
                 creationflags=_NO_WINDOW,
-                bufsize=0,
+                bufsize=STREAM_PIPE_BUFSIZE,
             )
             if decoder.stdout is None or encoder.stdin is None:
                 raise RuntimeError("Unable to open the AI streaming pipes")
             if uses_nvidia and (ai_worker is None or ai_worker.stdin is None or ai_worker.stdout is None):
                 raise RuntimeError("Unable to open the NVIDIA RTX worker pipes")
 
-            while True:
-                if self.stop_event.is_set():
-                    raise RuntimeError("Canceled by user")
+            def _terminate_all() -> None:
+                for proc in (decoder, ai_worker, encoder):
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+
+            def _decode_one():
                 raw_frame = self._read_exact(decoder.stdout, input_frame_bytes)
                 if not raw_frame:
-                    break
+                    return None
                 if len(raw_frame) != input_frame_bytes:
                     raise RuntimeError(
                         f"FFmpeg returned a partial raw frame ({len(raw_frame):,} of {input_frame_bytes:,} bytes)"
                     )
                 if uses_nvidia:
-                    ai_worker.stdin.write(raw_frame)
+                    if in_worker_fusion_head is not None:
+                        if deinterlacer is not None:
+                            import numpy as _np
+
+                            planes = _np.frombuffer(raw_frame, dtype=_np.uint8).reshape(3, input_height, input_width)
+                            raw_frame = deinterlacer.process(planes).tobytes(order="C")
+                        return (raw_frame, None)
+                    if fusion_head is not None:
+                        import numpy as _np
+
+                        planes = _np.frombuffer(raw_frame, dtype=_np.uint8).reshape(3, input_height, input_width)
+                        if deinterlacer is not None:
+                            planes = deinterlacer.process(planes)
+                        rgb = fidelity_yuv_to_rgb(planes[0], planes[1], planes[2], matrix=fusion_matrix, peak=255.0)
+                        rgb_bytes = _np.clip(_np.rint(rgb * 255.0), 0, 255).astype(_np.uint8).tobytes(order="C")
+                        return (rgb_bytes, planes)
+                    if deinterlacer is not None:
+                        import numpy as _np
+
+                        packed = _np.frombuffer(raw_frame, dtype=_np.uint8).reshape(input_height, input_width, 3)
+                        fixed = deinterlacer.process(packed.transpose(2, 0, 1)[[1, 0, 2]])
+                        raw_frame = fixed[[1, 0, 2]].transpose(1, 2, 0).astype(_np.uint8).tobytes(order="C")
+                    return (raw_frame, None)
+                source = runner.np.frombuffer(raw_frame, dtype=sample_dtype).reshape(input_height, input_width, 3)
+                if deinterlacer is not None:
+                    fixed = deinterlacer.process(source.transpose(2, 0, 1)[[1, 0, 2]])
+                    source = fixed[[1, 0, 2]].transpose(1, 2, 0).astype(sample_dtype)
+                return source
+
+            def _infer_one(item) -> bytes:
+                if uses_nvidia:
+                    worker_input, planes = item
+                    ai_worker.stdin.write(worker_input)
                     ai_worker.stdin.flush()
                     payload = self._read_exact(ai_worker.stdout, output_frame_bytes)
                     if len(payload) != output_frame_bytes:
                         ai_worker_log.seek(0)
                         details = ai_worker_log.read().decode("utf-8", errors="replace")[-4000:]
                         raise RuntimeError(f"NVIDIA RTX worker returned a partial frame.\n{details}")
-                else:
-                    source = runner.np.frombuffer(raw_frame, dtype=sample_dtype).reshape(input_height, input_width, 3)
-                    enhanced = runner.upscale_array(source, cancel_event=self.stop_event)
-                    if high_precision:
-                        payload = enhanced.astype("<u2", copy=False).tobytes(order="C")
-                    else:
-                        payload = enhanced.tobytes(order="C")
+                    if fusion_head is not None:
+                        import numpy as _np
+
+                        ai_rgb = _np.frombuffer(payload, dtype=_np.uint8).reshape(output_height, output_width, 3)
+                        payload = fusion_head.fuse(
+                            ai_rgb, planes, matrix=fusion_matrix,
+                            detail=NVIDIA_FUSION_DETAIL, chroma_mix=NVIDIA_FUSION_CHROMA_MIX,
+                        ).astype("<u2", copy=False).tobytes(order="C")
+                    return payload
+                enhanced = runner.upscale_array(item, cancel_event=self.stop_event)
+                if high_precision:
+                    return enhanced.astype("<u2", copy=False).tobytes(order="C")
+                return enhanced.tobytes(order="C")
+
+            def _encode_one(payload: bytes) -> None:
                 encoder.stdin.write(payload)
-                processed += 1
-                fraction = min(0.99, processed / max(1, frame_count))
+
+            def _on_done(count: int) -> None:
+                fraction = min(0.99, count / max(1, frame_count))
                 self._set_stage_progress(1, fraction, stage_name="stream decode")
                 self._set_stage_progress(
                     2,
@@ -2032,6 +2347,16 @@ class PipelineRunner:
                     stage_name="NVIDIA RTX VSR" if uses_nvidia else "DirectML AI upscale",
                 )
                 self._set_stage_progress(6, fraction, stage_name="single final encode")
+
+            processed = run_streaming_pipeline(
+                decode_frame=_decode_one,
+                infer_frame=_infer_one,
+                encode_frame=_encode_one,
+                stop_event=self.stop_event,
+                queue_size=3,
+                on_frame_done=_on_done,
+                on_abort=_terminate_all,
+            )
 
             decoder.stdout.close()
             decoder_code = decoder.wait()
@@ -2087,6 +2412,313 @@ class PipelineRunner:
         self._set_stage_progress(3, 1.0, stage_name="post-processing complete")
         self._set_stage_progress(4, 1.0, stage_name="frame stream complete")
         self._set_stage_progress(5, 1.0, stage_name="interpolation complete")
+        self._emit_progress(100.0, stage_index=6, stage_fraction=1.0, stage_name="finalizing output")
+        self.log("=" * 78)
+        self.log("Completed successfully")
+        self.log(f"Output: {output_path}")
+        self.log(f"Output size: {output_path.stat().st_size / 1024**2:.2f} MB")
+        self.log("=" * 78)
+
+    def _run_restore_streaming_video(
+        self,
+        *,
+        model_key: str,
+        input_path: Path,
+        output_path: Path,
+        media_props,
+        source_fps: float,
+        frame_count: int,
+        work_duration: float,
+        pre_filter: str | None,
+        post_filter: str | None,
+        interpolation_enabled: bool,
+    ) -> None:
+        """Decode Y'CbCr -> fidelity-fused restore graph -> single final encode.
+
+        Unlike the RGB path, frames never round-trip through an FFmpeg RGB
+        conversion: the source's own luma/chroma low frequencies are carried to
+        the output, so tone, super-whites/blacks and colour cannot drift, and the
+        network only contributes texture and edges.
+        """
+        import numpy as _np
+
+        model = RESTORE_CATALOG[model_key]
+        model_path = _ONNX_MODELS_DIR / model.filename
+        matrix = fidelity_matrix_for(media_props.color_space)
+        detail = float(self.settings.restore_detail if self.settings.restore_detail >= 0 else model.detail)
+        high_precision = bool(media_props.is_hdr or media_props.is_high_bit_depth)
+        decode_pix_fmt = "yuv444p16le" if high_precision else "yuv444p"
+        sample_dtype = _np.dtype("<u2") if high_precision else _np.uint8
+        bytes_per_sample = 2 if high_precision else 1
+        input_width = int(media_props.width)
+        input_height = int(media_props.height)
+        output_width = input_width * model.scale
+        output_height = input_height * model.scale
+        input_frame_bytes = input_width * input_height * 3 * bytes_per_sample
+        output_frame_bytes = output_width * output_height * 3 * 2
+
+        vram_mb = self._detect_vram_mb()
+        worker_candidate = discover_nvidia_worker(_APP_DIR, _PERSISTENT_DATA_DIR)
+        prefer_cuda_worker = (
+            os.environ.get("PIXELFORGE_DISABLE_CUDA_RESTORE", "").strip() != "1"
+            and nvidia_worker_supports_cuda_restore(worker_candidate)
+        )
+        tile_override = str(os.environ.get("PIXELFORGE_TILE_SIZE", "")).strip()
+        tile_size = (
+            int(tile_override)
+            if tile_override.isdigit()
+            else select_optimal_tile_size(
+                vram_mb,
+                model.scale,
+                "CUDAExecutionProvider" if prefer_cuda_worker else "DmlExecutionProvider",
+                default_tile=model.tile_size,
+            )
+        )
+
+        runner: RestoreUpscaler | None = None
+        cuda_worker: subprocess.Popen[bytes] | None = None
+        cuda_worker_log = tempfile.TemporaryFile(mode="w+b") if prefer_cuda_worker else None
+        if prefer_cuda_worker and worker_candidate is not None:
+            try:
+                cuda_worker = self._start_cuda_restore_worker(
+                    worker=worker_candidate,
+                    model_path=model_path,
+                    width=input_width,
+                    height=input_height,
+                    scale=model.scale,
+                    matrix=matrix,
+                    detail=detail,
+                    chroma_mix=model.chroma_mix,
+                    tile_size=tile_size,
+                    context=model.context,
+                    high_bit=high_precision,
+                    stderr=cuda_worker_log,
+                )
+            except Exception as exc:
+                self.log(f"[WARN] CUDA restore worker failed to start ({exc}); falling back to DirectML.")
+                cuda_worker = None
+
+        if cuda_worker is None:
+            runner = RestoreUpscaler(model_path, model.scale, tile_size=tile_size, context=model.context)
+            self.log(f"[INFO] ONNX provider: {runner.provider} | tile={runner.tile_size}")
+        self.log(
+            f"[INFO] Fidelity restore: {model.label} | detail={detail:.2f} chroma_mix={model.chroma_mix:.2f} "
+            f"matrix={matrix} (Y'CbCr path, no RGB round trip)"
+        )
+        if high_precision:
+            self.log("[INFO] High-bit restore path: 16-bit Y'CbCr in, FP32 inference, 16-bit Y'CbCr to the encoder.")
+
+        # Always hand the network limited-range samples; full-range (JPEG/phone)
+        # sources are converted once here and tagged as limited on output.
+        decode_filters = [value for value in [pre_filter] if value]
+        decode_filters.append(self._interlace_aware_format(decode_pix_fmt, "out_range=tv"))
+        deinterlacer = self._make_deinterlacer()
+        if deinterlacer is not None:
+            self.log("[INFO] Motion-compensated field reconstruction runs before the restore network.")
+        hwaccel_args = video_decode_hwaccel_args(
+            media_props,
+            available_ffmpeg_hwaccels(),
+            prefer_hardware=self.settings.prefer_hardware_encode,
+        )
+        decode_command = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+        decode_command += hwaccel_args
+        decode_command += self._trim_input_args()
+        decode_command += ["-i", str(input_path), "-map", "0:v:0", "-vsync", "0", "-vf", ",".join(decode_filters)]
+        decode_command += ["-f", "rawvideo", "-pix_fmt", decode_pix_fmt, "pipe:1"]
+
+        suffix = output_path.suffix.lower()
+        if suffix not in {".mp4", ".mkv", ".mov"}:
+            raise ValueError("Streaming video output must use .mp4, .mkv, or .mov.")
+        if self.settings.video_codec == "ProRes 422 HQ" and suffix != ".mov":
+            raise ValueError("ProRes 422 HQ requires a .mov output file.")
+
+        encode_args, encoder_label = video_encode_args(
+            self.settings.video_codec,
+            prefer_hardware=self.settings.prefer_hardware_encode,
+            crf=self.settings.crf,
+            encode_preset=self.settings.encode_preset,
+            source=media_props,
+            encoders=available_ffmpeg_encoders(),
+        )
+        encode_filters = [value for value in [post_filter] if value]
+        final_fps = float(source_fps)
+        if interpolation_enabled:
+            encode_filters.append(
+                f"minterpolate=fps={self.settings.target_fps}:mi_mode=mci:mc_mode=aobmc:"
+                "me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10"
+            )
+            final_fps = float(self.settings.target_fps)
+
+        color_args = color_metadata_args(media_props)
+        encode_command = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pixel_format", "yuv444p16le", "-color_range", "tv",
+        ]
+        if matrix_tag := {"bt709": "bt709", "bt2020": "bt2020nc"}.get(matrix):
+            encode_command += ["-colorspace", matrix_tag]
+        encode_command += [
+            "-video_size", f"{output_width}x{output_height}",
+            "-framerate", f"{source_fps:.8f}", "-i", "pipe:0",
+        ]
+        encode_command += self._trim_input_args()
+        encode_command += ["-i", str(input_path), "-map", "0:v:0"]
+        if self.settings.include_audio:
+            encode_command += ["-map", "1:a?"] if self.settings.preserve_media else ["-map", "1:a:0?"]
+        if self.settings.preserve_media:
+            encode_command += ["-map", "1:s?", "-map_metadata", "1", "-map_chapters", "1"]
+            if suffix == ".mkv":
+                encode_command += ["-map", "1:t?"]
+        encode_command += encode_args
+        if encode_filters:
+            encode_command += ["-vf", ",".join(encode_filters)]
+        encode_command += color_args + ["-color_range", "tv"]
+        if self.settings.include_audio:
+            encode_command += ["-c:a", "copy"]
+        if self.settings.preserve_media and media_props.subtitle_streams:
+            encode_command += ["-c:s", "mov_text" if suffix in {".mp4", ".mov"} else "copy"]
+        if self.settings.preserve_media and suffix == ".mkv" and media_props.attachment_streams:
+            encode_command += ["-c:t", "copy"]
+        encode_command += ["-t", f"{work_duration:.6f}", "-max_muxing_queue_size", "4096"]
+        if suffix in {".mp4", ".mov"}:
+            encode_command += ["-movflags", "+faststart"]
+        encode_command.append(str(output_path))
+
+        self.log("[1/6] Streaming source frames as Y'CbCr (bounded memory)")
+        self.log("[2/6] Fidelity restore (CUDA)" if cuda_worker is not None else "[2/6] Fidelity restore (DirectML)")
+        self.log("[3/6] Post-processing in final FFmpeg graph" if post_filter else "[3/6] Post-processing skipped")
+        self.log("[4/6] No intermediate video or frame checkpoint encode")
+        self.log("[5/6] FFmpeg minterpolate in final graph" if interpolation_enabled else "[5/6] Interpolation skipped")
+        self.log(f"[6/6] Single final encode and media mux — {encoder_label}")
+
+        decoded_log = tempfile.TemporaryFile(mode="w+b")
+        encoded_log = tempfile.TemporaryFile(mode="w+b")
+        decoder = None
+        encoder = None
+        processed = 0
+        try:
+            encoder = subprocess.Popen(
+                encode_command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=encoded_log,
+                creationflags=_NO_WINDOW, bufsize=STREAM_PIPE_BUFSIZE,
+            )
+            self.current_process = encoder
+            decoder = subprocess.Popen(
+                decode_command, stdout=subprocess.PIPE, stderr=decoded_log, creationflags=_NO_WINDOW,
+                bufsize=STREAM_PIPE_BUFSIZE,
+            )
+            if decoder.stdout is None or encoder.stdin is None:
+                raise RuntimeError("Unable to open the restore streaming pipes")
+            if cuda_worker is not None and (cuda_worker.stdin is None or cuda_worker.stdout is None):
+                raise RuntimeError("Unable to open the CUDA restore worker pipes")
+
+            def _terminate_all() -> None:
+                for proc in (decoder, cuda_worker, encoder):
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+
+            def _decode_one():
+                raw_frame = self._read_exact(decoder.stdout, input_frame_bytes)
+                if not raw_frame:
+                    return None
+                if len(raw_frame) != input_frame_bytes:
+                    raise RuntimeError(
+                        f"FFmpeg returned a partial raw frame ({len(raw_frame):,} of {input_frame_bytes:,} bytes)"
+                    )
+                if cuda_worker is not None:
+                    if deinterlacer is not None:
+                        planes = _np.frombuffer(raw_frame, dtype=sample_dtype).reshape(3, input_height, input_width)
+                        return deinterlacer.process(planes).astype(sample_dtype, copy=False).tobytes(order="C")
+                    return raw_frame
+                planes = _np.frombuffer(raw_frame, dtype=sample_dtype).reshape(3, input_height, input_width)
+                if deinterlacer is not None:
+                    planes = deinterlacer.process(planes)
+                return planes
+
+            def _infer_one(item) -> bytes:
+                if cuda_worker is not None:
+                    cuda_worker.stdin.write(item)
+                    cuda_worker.stdin.flush()
+                    payload = self._read_exact(cuda_worker.stdout, output_frame_bytes)
+                    if len(payload) != output_frame_bytes:
+                        details = ""
+                        if cuda_worker_log is not None:
+                            cuda_worker_log.seek(0)
+                            details = cuda_worker_log.read().decode("utf-8", errors="replace")[-4000:]
+                        raise RuntimeError(f"CUDA restore worker returned a partial frame.\n{details}")
+                    return payload
+                assert runner is not None
+                fused = runner.process(
+                    item, matrix=matrix, detail=detail, chroma_mix=model.chroma_mix, cancel_event=self.stop_event
+                )
+                return fused.astype("<u2", copy=False).tobytes(order="C")
+
+            def _encode_one(payload: bytes) -> None:
+                encoder.stdin.write(payload)
+
+            def _on_done(count: int) -> None:
+                fraction = min(0.99, count / max(1, frame_count))
+                self._set_stage_progress(1, fraction, stage_name="stream decode")
+                self._set_stage_progress(2, fraction, stage_name="fidelity restore")
+                self._set_stage_progress(6, fraction, stage_name="single final encode")
+
+            processed = run_streaming_pipeline(
+                decode_frame=_decode_one,
+                infer_frame=_infer_one,
+                encode_frame=_encode_one,
+                stop_event=self.stop_event,
+                queue_size=3,
+                on_frame_done=_on_done,
+                on_abort=_terminate_all,
+            )
+
+            decoder.stdout.close()
+            decoder_code = decoder.wait()
+            if cuda_worker is not None:
+                cuda_worker.stdin.close()
+                cuda_code = cuda_worker.wait(timeout=30)
+                if cuda_code != 0:
+                    details = ""
+                    if cuda_worker_log is not None:
+                        cuda_worker_log.seek(0)
+                        details = cuda_worker_log.read().decode("utf-8", errors="replace")[-4000:]
+                    raise RuntimeError(f"CUDA restore worker failed with exit code {cuda_code}.\n{details}")
+            encoder.stdin.close()
+            encoder_code = encoder.wait()
+            self.current_process = None
+            if decoder_code != 0 or encoder_code != 0:
+                decoded_log.seek(0)
+                encoded_log.seek(0)
+                details = (decoded_log.read() + b"\n" + encoded_log.read()).decode("utf-8", errors="replace")[-6000:]
+                raise RuntimeError(f"Restore pipeline failed (decoder={decoder_code}, encoder={encoder_code}).\n{details}")
+        except Exception:
+            for process in (decoder, cuda_worker, encoder):
+                if process is not None and process.poll() is None:
+                    process.terminate()
+            raise
+        finally:
+            self.current_process = None
+            decoded_log.close()
+            encoded_log.close()
+            if cuda_worker_log is not None:
+                cuda_worker_log.close()
+
+        if processed < 1 or not output_path.is_file():
+            raise RuntimeError("Restore pipeline produced no output frames")
+        output_duration = self.get_video_duration(output_path)
+        self.log(
+            f"Integrity check: expected {work_duration:.3f}s, output {output_duration:.3f}s, "
+            f"drift {output_duration - work_duration:+.3f}s."
+        )
+        self.log(
+            f"Frame summary: streamed {processed:,}, output {self.get_frame_count(output_path):,}, "
+            f"output FPS {self.get_fps(output_path):.3f} (target {final_fps:.3f})"
+        )
+        for stage, label in ((1, "stream decode complete"), (2, "fidelity restore complete"),
+                             (3, "post-processing complete"), (4, "frame stream complete"),
+                             (5, "interpolation complete")):
+            self._set_stage_progress(stage, 1.0, stage_name=label)
         self._emit_progress(100.0, stage_index=6, stage_fraction=1.0, stage_name="finalizing output")
         self.log("=" * 78)
         self.log("Completed successfully")
@@ -2368,12 +3000,16 @@ class PipelineRunner:
         model_key = self.settings.model
 
         # Determine which binary family handles this model
-        uses_onnx = model_key in ONNX_MODEL_CATALOG
+        uses_restore = model_key in RESTORE_CATALOG
+        uses_onnx = model_key in ONNX_MODEL_CATALOG or uses_restore
         uses_nvidia = model_key == NVIDIA_MODEL_KEY
         if uses_nvidia:
             worker = self._resolve_nvidia_worker()
             exe_path = Path(worker.command[0])
             exe_label = "NVIDIA RTX VSR"
+        elif uses_restore:
+            exe_path = _ONNX_MODELS_DIR / RESTORE_CATALOG[model_key].filename
+            exe_label = "Fidelity Restore DirectML"
         elif uses_onnx:
             exe_path = _ONNX_MODELS_DIR / ONNX_MODEL_CATALOG[model_key].filename
             exe_label = "SPAN DirectML"
@@ -2413,7 +3049,7 @@ class PipelineRunner:
                 f"VRAM={hardware.vram_mb} MiB | CUDA capability={hardware.compute_capability}"
             )
         elif uses_onnx:
-            model = ONNX_MODEL_CATALOG[model_key]
+            model = RESTORE_CATALOG.get(model_key) or ONNX_MODEL_CATALOG[model_key]
             self.log(
                 f"[INFO] Modern model: {model.label} | license={model.license_name} | "
                 f"attribution={model.attribution}"
@@ -2502,12 +3138,20 @@ class PipelineRunner:
 
         frame_count = self.get_frame_count(input_path, duration_override=work_duration)
         initial_frame_count = frame_count
+        interlace_plan = self._interlace_plan(input_path, media_props)
         pre_filter = self._build_pre_filter(media_props)
-        if media_props.is_interlaced:
-            if self.settings.auto_deinterlace:
-                self.log(f"[INFO] Interlaced source detected ({media_props.field_order}); automatic BWDIF correction active.")
-            else:
-                self.log("[WARN] Interlaced source detected but automatic deinterlacing is disabled.")
+        if interlace_plan.get("active"):
+            method = (
+                "motion-compensated field reconstruction" if interlace_plan.get("mc") else "BWDIF"
+            )
+            self.log(
+                f"[INFO] Interlaced source ({'TFF' if interlace_plan.get('tff') else 'BFF'}, "
+                f"{interlace_plan.get('reason')}); automatic {method} active."
+            )
+        elif media_props.is_interlaced and not self.settings.auto_deinterlace:
+            self.log("[WARN] Interlaced source detected but automatic deinterlacing is disabled.")
+        elif media_props.is_interlaced:
+            self.log(f"[INFO] Interlace flag ignored: {interlace_plan.get('reason')}.")
         post_filter = self._build_post_filter()
         interpolation_enabled = self.settings.enable_interpolation and self.settings.target_fps > int(round(source_fps))
 
@@ -2534,7 +3178,8 @@ class PipelineRunner:
                     "interruption; choose RIFE, image sequence, or Keep intermediate files when frame checkpoints "
                     "are required."
                 )
-            self._run_onnx_streaming_video(
+            stream_runner = self._run_restore_streaming_video if uses_restore else self._run_onnx_streaming_video
+            stream_runner(
                 model_key=model_key,
                 input_path=input_path,
                 output_path=output_path,
@@ -2633,14 +3278,20 @@ class PipelineRunner:
             if self.is_image_input(input_path):
                 extract_cmd += ["-frames:v", "1"]
             extract_cmd += ["-vsync", "0", "-fps_mode", "passthrough"]
-            if pre_filter:
-                extract_cmd += ["-vf", pre_filter]
+            frame_deinterlacer = self._make_deinterlacer()
+            extract_filters = [value for value in [pre_filter] if value]
+            if frame_deinterlacer is not None:
+                extract_filters.append(self._interlace_aware_format("rgb24"))
+            if extract_filters:
+                extract_cmd += ["-vf", ",".join(extract_filters)]
             if self.settings.image_format == "jpg":
                 extract_cmd += ["-q:v", "2"]
             else:
                 extract_cmd += ["-qscale:v", "1"]
             extract_cmd += [str(frames_in / frame_pattern)]
             self._run_command(extract_cmd, "frame extraction", 1, progress_mode="frames", progress_target=frame_count)
+            if frame_deinterlacer is not None:
+                self._mc_deinterlace_directory(frames_in, frame_deinterlacer)
             self._checkpoint_mark(checkpoint_path, checkpoint, "extraction")
 
         extracted_count = len({
@@ -2815,224 +3466,6 @@ class PipelineRunner:
             interpolation_enabled=interpolation_enabled,
         )
         return
-
-        # Legacy implementation retained below for release-diff readability; unreachable.
-        # 4) Reassemble
-        self.log("[4/6] Reassembling video")
-        temp_video = work_dir / "temp_reassembled.mp4"
-        reassemble_cmd = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "info",
-            "-framerate",
-            f"{effective_source_fps}",
-            "-i",
-            str(source_frame_dir / frame_pattern),
-            "-c:v",
-            "libx264",
-            "-crf",
-            str(self.settings.crf),
-            "-preset",
-            self.settings.encode_preset,
-            "-pix_fmt",
-            "yuv420p",
-            str(temp_video),
-        ]
-        self._run_command(reassemble_cmd, "video reassembly", 4, progress_mode="time", progress_target=work_duration)
-
-        # 5) Optional interpolation
-        final_video_input = temp_video
-        if interpolation_enabled:
-            use_rife = self.settings.interp_engine == INTERP_ENGINE_RIFE
-            interp_video = work_dir / "temp_interpolated.mp4"
-
-            if use_rife:
-                self.log(f"[5/6] Frame interpolation — RIFE (model: {self.settings.rife_model})")
-                rife_frames_in  = work_dir / "rife_in"
-                rife_frames_out = work_dir / "rife_out"
-                rife_frames_in.mkdir(exist_ok=True)
-                rife_frames_out.mkdir(exist_ok=True)
-
-                if not _RIFE_EXE.exists():
-                    raise FileNotFoundError(
-                        f"rife-ncnn-vulkan.exe not found (final candidate: {_RIFE_EXE})\n"
-                        f"Download RIFE from its GitHub releases page and place it next to PixelForge-AI.exe."
-                    )
-                rife_model_path = _RIFE_MODELS_DIR / self.settings.rife_model
-                if not rife_model_path.exists():
-                    raise FileNotFoundError(
-                        f"RIFE model '{self.settings.rife_model}' not found inside {_RIFE_MODELS_DIR}\n"
-                        f"Expected folder rife-models/{self.settings.rife_model}/ with flownet .bin/.param files."
-                    )
-                self.log(f"[INFO] RIFE exe: {_RIFE_EXE}")
-                self.log(f"[INFO] RIFE model path: {rife_model_path}")
-
-                # Extract frames from the upscaled temp video for RIFE to process
-                rife_extract_cmd = [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(temp_video),
-                    "-vsync", "0", "-fps_mode", "passthrough",
-                    str(rife_frames_in / "frame_%08d.png"),
-                ]
-                self._run_command(rife_extract_cmd, "RIFE frame extraction", 5,
-                                  progress_mode="frames", progress_target=frame_count)
-
-                extracted_rife = sum(1 for f in rife_frames_in.iterdir() if f.suffix == ".png")
-                self.log(f"[INFO] RIFE input frames: {extracted_rife}")
-
-                # target_fps factor: RIFE doubles frames; for 2x only one pass needed
-                fps_factor = max(2, round(self.settings.target_fps / max(1.0, effective_source_fps)))
-                self.log(f"[INFO] RIFE FPS factor: {fps_factor}x  ({effective_source_fps:.2f} → {self.settings.target_fps} FPS)")
-
-                rife_cmd = [
-                    str(_RIFE_EXE),
-                    "-i", str(rife_frames_in),
-                    "-o", str(rife_frames_out),
-                    "-m", str(rife_model_path),
-                    "-f", "frame_%08d.png",
-                    "-j", "4:4:4",
-                ]
-                # UHD mode improves high-res flow estimation (free quality win on 1440p+ frames)
-                try:
-                    rife_w = int(self._ffprobe_value(temp_video, "width") or 0)
-                    rife_h = int(self._ffprobe_value(temp_video, "height") or 0)
-                    if max(rife_w, rife_h) >= 1440:
-                        rife_cmd.append("-u")
-                        self.log(f"[INFO] RIFE UHD mode enabled ({rife_w}x{rife_h})")
-                except Exception:
-                    pass
-                # -n = total target frame count in output (N input frames × fps_factor = 2x, 3x…)
-                rife_n = extracted_rife * fps_factor
-                rife_cmd.extend(["-n", str(rife_n)])
-                self.log(f"[INFO] RIFE cmd: {' '.join(str(a) for a in rife_cmd)}")
-                rife_out_count_approx = rife_n
-                self._run_command(rife_cmd, "RIFE interpolation", 5,
-                                  progress_mode="upscale", progress_target=rife_out_count_approx,
-                                  progress_path=rife_frames_out)
-
-                rife_frame_count = sum(1 for f in rife_frames_out.iterdir() if f.suffix == ".png")
-                self.log(f"[INFO] RIFE output frames: {rife_frame_count}")
-
-                # Reassemble RIFE frames → temp_interpolated.mp4
-                rife_reassemble_cmd = [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "info",
-                    "-framerate", str(self.settings.target_fps),
-                    "-i", str(rife_frames_out / "frame_%08d.png"),
-                    "-c:v", "libx264",
-                    "-crf", str(self.settings.crf),
-                    "-preset", self.settings.encode_preset,
-                    "-pix_fmt", "yuv420p",
-                    str(interp_video),
-                ]
-                self._run_command(rife_reassemble_cmd, "RIFE reassembly", 5,
-                                  progress_mode="frames", progress_target=rife_frame_count)
-
-            else:
-                self.log(f"[5/6] Frame interpolation — minterpolate (FFmpeg CPU)")
-                interp_filter = (
-                    f"minterpolate=fps={self.settings.target_fps}:mi_mode=mci:mc_mode=aobmc:"
-                    f"me_mode=bidir:vsbmc=1:scd=fdiff:scd_threshold=10"
-                )
-                self.log(f"[INFO] minterpolate filter: {interp_filter}")
-                interp_cmd = [
-                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "info",
-                    "-i", str(temp_video),
-                    "-vf", interp_filter,
-                    "-c:v", "libx264",
-                    "-crf", str(self.settings.crf),
-                    "-preset", self.settings.encode_preset,
-                    "-pix_fmt", "yuv420p",
-                    str(interp_video),
-                ]
-                self._run_command(interp_cmd, "minterpolate", 5,
-                                  progress_mode="time", progress_target=work_duration)
-
-            final_video_input = interp_video
-        else:
-            self.log("[5/6] Skipping interpolation")
-            self._set_stage_progress(5, 1.0, stage_name="interpolation (skipped)")
-
-        # 6) Optional audio mux
-        self.log("[6/6] Finalizing output")
-        if self.settings.include_audio:
-            audio_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info", "-i", str(final_video_input)]
-            audio_cmd += self._trim_input_args()
-            audio_cmd += [
-                "-i",
-                str(input_path),
-                "-c:v",
-                "copy",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0?",
-                str(output_path),
-            ]
-            self._run_command(audio_cmd, "audio mux", 6, progress_mode="time", progress_target=work_duration)
-        else:
-            copy_cmd = [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "info",
-                "-i",
-                str(final_video_input),
-                "-c",
-                "copy",
-                str(output_path),
-            ]
-            self._run_command(copy_cmd, "final copy", 6, progress_mode="time", progress_target=work_duration)
-
-        if not self.settings.keep_intermediate:
-            self.log("Cleaning intermediate work folder...")
-            for child in work_dir.rglob("*"):
-                if child.is_file():
-                    child.unlink(missing_ok=True)
-            for child in sorted(work_dir.rglob("*"), reverse=True):
-                if child.is_dir():
-                    child.rmdir()
-            work_dir.rmdir()
-
-        output_duration = self.get_video_duration(output_path)
-        duration_drift = output_duration - work_duration
-        duration_drift_pct = (abs(duration_drift) / max(0.001, work_duration)) * 100.0
-        try:
-            output_fps = self.get_fps(output_path)
-        except Exception:
-            output_fps = 0.0
-        try:
-            output_frame_count = self.get_frame_count(output_path)
-        except Exception:
-            output_frame_count = 0
-
-        output_size_mb = output_path.stat().st_size / (1024 * 1024)
-        self.log("[INFO] Run report sidecar output is disabled.")
-
-        self.log("=" * 78)
-        self.log("Completed successfully")
-        self.log(f"Output: {output_path}")
-        self.log(f"Output size: {output_size_mb:.2f} MB")
-        self.log(
-            "Integrity check: "
-            f"expected duration {work_duration:.3f}s, output duration {output_duration:.3f}s, "
-            f"drift {duration_drift:+.3f}s ({duration_drift_pct:.2f}%)"
-        )
-        self.log(
-            "Frame summary: "
-            f"extracted {frame_count:,}, output frames {output_frame_count:,}, "
-            f"effective source FPS {effective_source_fps:.3f}, output FPS {output_fps:.3f}"
-        )
-        if duration_drift_pct > 1.0 and abs(duration_drift) > 0.15:
-            self.log("[WARN] Output duration drift is above 1%; inspect source VFR behavior or interpolation settings.")
-        self.log("=" * 78)
-        self._emit_progress(100.0, stage_index=6, stage_fraction=1.0, stage_name="finalizing output")
 
 
 class V11BApp(tk.Tk):
@@ -7820,6 +8253,28 @@ class V11BApp(tk.Tk):
                             "--quality", quality,
                         ],
                     )
+            elif model_key in RESTORE_CATALOG:
+                restore = RESTORE_CATALOG[model_key]
+                restore_runner = RestoreUpscaler(
+                    _ONNX_MODELS_DIR / restore.filename, restore.scale,
+                    tile_size=restore.tile_size, context=restore.context,
+                )
+                restore_detail = float(settings.restore_detail if settings.restore_detail >= 0 else restore.detail)
+
+                class _RestorePreview:
+                    provider = restore_runner.provider
+
+                    @staticmethod
+                    def upscale_image(image, cancel_event=None, progress=None):
+                        return restore_runner.upscale_image(
+                            image, detail=restore_detail, chroma_mix=restore.chroma_mix,
+                            cancel_event=cancel_event, progress=progress,
+                        )
+
+                onnx_preview_runner = _RestorePreview()
+                exe_label = "Fidelity Restore DirectML"
+                def _build_upscale_cmd(src, dst, scale):
+                    return []
             elif model_key in ONNX_MODEL_CATALOG:
                 model = ONNX_MODEL_CATALOG[model_key]
                 model_path = _ONNX_MODELS_DIR / model.filename
@@ -7971,15 +8426,47 @@ class V11BApp(tk.Tk):
                     preview_media_props = probe_media(settings.input_video)
                 except Exception:
                     preview_media_props = None
-            pre_filter = PipelineRunner(settings, self.log_queue, self.stop_event)._build_pre_filter(preview_media_props)
+            preview_runner = PipelineRunner(settings, self.log_queue, self.stop_event)
             source_for_upscale = before_frame
+            preview_plan = (
+                preview_runner._interlace_plan(settings.input_video, preview_media_props)
+                if preview_media_props is not None else {}
+            )
+            pre_filter = preview_runner._build_pre_filter(preview_media_props)
+            if preview_plan.get("active") and preview_plan.get("mc"):
+                # Field reconstruction needs the previous frame: decode two frames, keep the second.
+                fps = max(1.0, PipelineRunner.get_fps(settings.input_video))
+                pair_raw = subprocess.run(
+                    ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                     "-ss", str(max(0.0, plan.primary_ts - 1.0 / fps)), "-i", str(settings.input_video),
+                     "-frames:v", "2", "-vf", preview_runner._interlace_aware_format("rgb24"),
+                     "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+                    capture_output=True, creationflags=_NO_WINDOW,
+                ).stdout
+                import numpy as _np
+
+                pw, ph = int(preview_media_props.width), int(preview_media_props.height)
+                frame_bytes = pw * ph * 3
+                if len(pair_raw) >= frame_bytes:
+                    pair = _np.frombuffer(pair_raw[: (len(pair_raw) // frame_bytes) * frame_bytes], _np.uint8)
+                    pair = pair.reshape(-1, ph, pw, 3)
+                    deinterlacer = preview_runner._make_deinterlacer()
+                    fixed = None
+                    for rgb in pair[-2:]:
+                        fixed = deinterlacer.process(rgb.transpose(2, 0, 1)[[1, 0, 2]])[[1, 0, 2]].transpose(1, 2, 0)
+                    full_fixed = Image.fromarray(_np.ascontiguousarray(fixed), mode="RGB")
+                    with Image.open(source_frame) as full_source:
+                        crop_box = self._preview_crop_box(full_source.convert("RGB"), center=crop_center, crop_mode=crop_mode)
+                    full_fixed.crop(crop_box).save(pre_frame, format="PNG", compress_level=1)
+                    source_for_upscale = pre_frame
             if pre_filter:
+                filtered_frame = compare_root / "pre_filtered.png"
                 pre_cmd = [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(before_frame), "-vf", pre_filter, str(pre_frame),
+                    "-i", str(source_for_upscale), "-vf", pre_filter, str(filtered_frame),
                 ]
                 self._run_preview_command(pre_cmd, cancel_event)
-                source_for_upscale = pre_frame
+                source_for_upscale = filtered_frame
 
             if onnx_preview_runner is not None:
                 def _onnx_progress(done: int, total: int) -> None:
@@ -8459,7 +8946,20 @@ class V11BApp(tk.Tk):
             keep_intermediate=bool(self.keep_intermediate_var.get()),
             auto_deinterlace=bool(self.auto_deinterlace_var.get()),
             nvidia_vsr_mode=self.nvidia_vsr_mode_var.get().strip() or "auto-standard",
+            restore_detail=self._restore_detail_for_current_profile(self.model_var.get().strip()),
         )
+
+    def _restore_detail_for_current_profile(self, model_key: str) -> float:
+        """Tested detail strength for the selected profile; model default otherwise."""
+        if model_key not in RESTORE_CATALOG:
+            return -1.0
+        try:
+            preset = get_profile_preset(self.selected_speed_profile, self.selected_upscaling_profile)
+        except Exception:
+            return -1.0
+        if preset.get("model") != model_key:
+            return -1.0
+        return float(preset.get("restore_detail", -1.0))
 
     def _estimate_time(self, silent: bool = False) -> None:
         self._start_system_detection()

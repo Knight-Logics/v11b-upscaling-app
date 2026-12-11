@@ -1,5 +1,5 @@
 param(
-  [string]$AppVersion = "1.0.22"
+  [string]$AppVersion = "1.0.23"
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,7 +7,7 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
 if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') {
-  throw "AppVersion must use semantic form such as 1.0.22"
+  throw "AppVersion must use semantic form such as 1.0.23"
 }
 
 $venv = Join-Path $root ".venv-nvidia"
@@ -26,6 +26,16 @@ if (Test-Path -LiteralPath $releaseRoot) { Remove-Item -LiteralPath $releaseRoot
 New-Item -ItemType Directory -Path $buildRoot | Out-Null
 New-Item -ItemType Directory -Path $releaseRoot | Out-Null
 
+$cu13Bin = Join-Path $venv "Lib\site-packages\nvidia\cu13\bin\x86_64"
+$cudnnBin = Join-Path $venv "Lib\site-packages\nvidia\cudnn\bin"
+$extraBinArgs = @()
+if (Test-Path -LiteralPath $cu13Bin) {
+  $extraBinArgs += @("--add-binary", "$cu13Bin\*.dll;nvidia\cu13\bin\x86_64")
+}
+if (Test-Path -LiteralPath $cudnnBin) {
+  $extraBinArgs += @("--add-binary", "$cudnnBin\*.dll;nvidia\cudnn\bin")
+}
+
 & $python -m PyInstaller --noconfirm --clean --onedir --console `
   --name "PixelForge-NVIDIA-Worker" `
   --distpath $distRoot `
@@ -35,12 +45,19 @@ New-Item -ItemType Directory -Path $releaseRoot | Out-Null
   --collect-all cupy `
   --collect-all cupy_backends `
   --collect-all cuda `
+  --collect-all onnxruntime `
   --hidden-import graphlib `
+  --hidden-import pixelforge.onnx_upscale `
+  --hidden-import pixelforge.fidelity `
+  --exclude-module onnxruntime.quantization `
+  --exclude-module onnxruntime.tools `
+  --exclude-module onnxruntime.transformers `
   --exclude-module cupy.testing `
   --exclude-module cupyx.scipy `
   --exclude-module cupyx.distributed `
   --exclude-module numpy.testing `
   --exclude-module numpy.tests `
+  @extraBinArgs `
   (Join-Path $root "pixelforge\nvidia_worker.py")
 if ($LASTEXITCODE -ne 0) {
   throw "NVIDIA worker PyInstaller build failed with exit code $LASTEXITCODE"

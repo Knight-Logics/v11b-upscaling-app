@@ -33,3 +33,35 @@ ChatGPT Image Mar 29, 2026, 08_32_35 PM.png
 _copy_test.txt
 rn.txt
 _test_models.ps1
+
+# --- secrets hardening 2026-10-11: never commit env files, keys or credentials ---
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+!.env*.example
+!*.env.example
+!.env.sample
+!.env*.sample
+!.env.template
+!.env*.template
+.secrets/
+*.pem
+*.pfx
+*.p12
+*.key
+*-sa.json
+*service-account*.json
+client_secret*.json
+credentials.json
+rclone.conf
+*rclone*.conf
+accounts.env*# Research-only restore screening models (never shipped; see tools/screen_restore_models.py)
+onnx-models/screen*/
+
+# Local backups, benchmarks & engine download scratch (never commit)
+*.bak-*
+_benchmarks/
+_engine_downloads/
+RUN_QUALITY_SCREEN.vbs

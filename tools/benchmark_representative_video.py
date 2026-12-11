@@ -39,12 +39,24 @@ class Candidate:
     content: str
     smooth_60: bool = False
     nvidia_mode: str = ""
+    # Pin a specific engine (used to keep the v1.0.22 defaults in the report as
+    # a before/after reference); empty = whatever the current preset selects.
+    model: str = ""
+    label: str = ""
 
     @property
     def name(self) -> str:
+        if self.label:
+            return self.label
         suffix = "_60fps" if self.smooth_60 else ""
         mode_suffix = f"_{self.nvidia_mode}" if self.nvidia_mode else ""
         return f"pixelforge_{self.speed}_{self.content}{suffix}{mode_suffix}"
+
+
+def legacy(speed: str, content: str, model: str, smooth_60: bool = False) -> Candidate:
+    """The v1.0.22 shipping engine for this profile, for before/after rows."""
+    suffix = "_60fps" if smooth_60 else ""
+    return Candidate(speed, content, smooth_60, model=model, label=f"v1022_{speed}_{content}{suffix}")
 
 
 @dataclass(frozen=True)
@@ -63,7 +75,7 @@ CASES = (
         "live_faces.mkv",
         (
             Candidate("balanced", "live"), Candidate("quality", "live"), Candidate("nvidia", "live"),
-            Candidate("nvidia", "live", nvidia_mode="clean-ultra"),
+            legacy("quality", "live", "realsr-df2k"), legacy("nvidia", "live", "nvidia-rtx-vsr"),
         ),
     ),
     Case(
@@ -72,7 +84,7 @@ CASES = (
         "live_detail.mkv",
         (
             Candidate("balanced", "restore"), Candidate("quality", "restore"), Candidate("nvidia", "restore"),
-            Candidate("nvidia", "restore", nvidia_mode="clean-ultra"),
+            legacy("quality", "restore", "realsr-df2k-jpeg"),
         ),
     ),
     Case(
@@ -81,6 +93,7 @@ CASES = (
         "animation_faces.mkv",
         (
             Candidate("balanced", "animation"), Candidate("quality", "animation"), Candidate("nvidia", "animation"),
+            legacy("quality", "animation", "realcugan-se-x2-n0"), legacy("nvidia", "animation", "nvidia-rtx-vsr"),
         ),
     ),
     Case(
@@ -89,20 +102,24 @@ CASES = (
         "animation_arch.mkv",
         (
             Candidate("balanced", "animation"), Candidate("quality", "animation"), Candidate("nvidia", "animation"),
+            legacy("balanced", "animation", "realcugan-se-x2-n1"),
         ),
     ),
     Case(
         "motion_city_30_to_60",
         "motion_city_30fps_2x.mp4",
         "motion_city_60fps.mkv",
-        (Candidate("balanced", "live", True), Candidate("nvidia", "live", True)),
+        (
+            Candidate("balanced", "live", True), Candidate("nvidia", "live", True),
+            legacy("balanced", "live", "realsr-df2k", True),
+        ),
         "minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1",
     ),
     Case(
         "interlaced_city_30i",
         "motion_city_30i_2x.mp4",
         "motion_city_30fps.mkv",
-        (Candidate("balanced", "live"), Candidate("nvidia", "live")),
+        (Candidate("balanced", "live"), Candidate("nvidia", "live"), legacy("balanced", "live", "realsr-df2k")),
         "bwdif=mode=send_frame:parity=auto:deint=all",
     ),
 )
@@ -143,7 +160,10 @@ def baseline(source: Path, output: Path, width: int, height: int, extra_filter: 
 
 
 def settings_for(case: Case, candidate: Candidate, source: Path, output: Path, reference: Path):
-    preset = APP.get_profile_preset(candidate.speed, candidate.content)
+    preset = dict(APP.get_profile_preset(candidate.speed, candidate.content))
+    if candidate.model:
+        preset["model"] = candidate.model
+        preset["scale"] = max(APP.MODEL_NATIVE_SCALES.get(candidate.model, {preset["scale"]}))
     reference_media = APP.probe_media(reference)
     return APP.PipelineSettings(
         input_video=source,
@@ -184,6 +204,9 @@ def settings_for(case: Case, candidate: Candidate, source: Path, output: Path, r
         keep_intermediate=False,
         auto_deinterlace=True,
         nvidia_vsr_mode=candidate.nvidia_mode or str(preset.get("nvidia_vsr_mode", "auto-standard")),
+        restore_detail=float(preset.get("restore_detail", -1.0)),
+        # v1.0.22 rows reproduce the old RTX path exactly (no fidelity head).
+        nvidia_fidelity=not candidate.label.startswith("v1022_"),
     )
 
 
@@ -201,17 +224,50 @@ def process_candidate(case: Case, candidate: Candidate, source: Path, reference:
     return elapsed, "\n".join(lines)
 
 
-def metric(reference: Path, candidate: Path, kind: str, report_dir: Path) -> float:
-    shared = (
-        "[0:v]setpts=PTS-STARTPTS,format=yuv420p[dist];"
-        "[1:v]setpts=PTS-STARTPTS,format=yuv420p[ref];"
+def frame_rate_fraction(path: Path) -> tuple[int, int]:
+    """Return the stream's nominal frame rate as an exact integer fraction."""
+    completed = run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+            "stream=r_frame_rate", "-of", "default=nw=1:nk=1", str(path),
+        ],
+        capture=True,
     )
-    if kind == "vmaf":
-        log_path = (report_dir / f"vmaf-{candidate.stem}.json").as_posix().replace(":", "\\:")
-        graph = shared + f"[dist][ref]libvmaf=log_fmt=json:log_path='{log_path}':n_threads=8"
+    text = (completed.stdout or "").strip() or "24/1"
+    numerator, _, denominator = text.partition("/")
+    return max(1, int(numerator)), max(1, int(denominator or "1"))
+
+
+def aligned_inputs(reference: Path) -> str:
+    """Pair frames by index, never by container timestamp.
+
+    The v1.0.20 harness used ``setpts=PTS-STARTPTS``.  Matroska references store
+    millisecond timestamps (0, 42, 83 ms ...) while MP4 candidates store exact
+    1/24 s steps (0, 41.67, 83.33 ms ...).  FFmpeg's metric framesync then paired
+    every third candidate frame with the *previous* reference frame, which
+    depressed every score and rewarded over-sharpened output.  Rebuilding the
+    timestamps from the frame number makes frame N always meet frame N.
+    """
+    numerator, denominator = frame_rate_fraction(reference)
+    retime = f"settb=1/{numerator},setpts=N*{denominator}"
+    return (
+        f"[0:v]{retime},format=yuv420p[dist];"
+        f"[1:v]{retime},format=yuv420p[ref];"
+    )
+
+
+def metric(reference: Path, candidate: Path, kind: str, report_dir: Path) -> float:
+    shared = aligned_inputs(reference)
+    if kind in {"vmaf", "vmaf_neg"}:
+        log_file = report_dir / f"{kind.replace('_', '-')}-{candidate.stem}.json"
+        log_path = log_file.as_posix().replace(":", "\\:")
+        model = ":model=version=vmaf_v0.6.1neg" if kind == "vmaf_neg" else ""
+        graph = shared + f"[dist][ref]libvmaf=log_fmt=json:log_path='{log_path}':n_threads=8{model}"
         run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(candidate), "-i", str(reference), "-lavfi", graph, "-f", "null", "NUL"])
-        payload = json.loads((report_dir / f"vmaf-{candidate.stem}.json").read_text(encoding="utf-8"))
-        return float(payload["pooled_metrics"]["vmaf"]["mean"])
+        payload = json.loads(log_file.read_text(encoding="utf-8"))
+        pooled = payload["pooled_metrics"]
+        key = "vmaf" if "vmaf" in pooled else next(iter(pooled))
+        return float(pooled[key]["mean"])
     graph = shared + f"[dist][ref]{kind}"
     completed = run(
         ["ffmpeg", "-hide_banner", "-i", str(candidate), "-i", str(reference), "-lavfi", graph, "-f", "null", "NUL"],
@@ -224,9 +280,17 @@ def metric(reference: Path, candidate: Path, kind: str, report_dir: Path) -> flo
     return float(match.group(1))
 
 
-def evaluate(reference: Path, candidate: Path, report_dir: Path) -> dict[str, float]:
+def evaluate(reference: Path, candidate: Path, report_dir: Path) -> dict[str, float | None]:
+    try:
+        vmaf_neg: float | None = round(metric(reference, candidate, "vmaf_neg", report_dir), 4)
+    except (subprocess.CalledProcessError, KeyError, ValueError, StopIteration):
+        # Older libvmaf builds lack the built-in NEG model; keep the run usable.
+        vmaf_neg = None
     return {
         "vmaf": round(metric(reference, candidate, "vmaf", report_dir), 4),
+        # VMAF NEG ("no enhancement gain") does not reward sharpening/contrast
+        # tricks, so it is the fairer number for comparing AI restorers.
+        "vmaf_neg": vmaf_neg,
         "ssim": round(metric(reference, candidate, "ssim", report_dir), 6),
         "psnr": round(metric(reference, candidate, "psnr", report_dir), 4),
     }

@@ -48,10 +48,12 @@ class ProfilePresetTests(unittest.TestCase):
                     self.assertIn(preset["scale"], MODEL_NATIVE_SCALES[preset["model"]])
                     self.assertTrue(preset["auto_deinterlace"])
 
-    def test_balanced_natural_uses_benchmark_winning_realsr(self) -> None:
+    def test_balanced_natural_uses_fidelity_restore(self) -> None:
+        # v1.0.23: RealSR DF2K lost to Lanczos once the benchmark was frame-aligned.
         preset = get_profile_preset("balanced", "live")
-        self.assertEqual(preset["model"], "realsr-df2k")
+        self.assertEqual(preset["model"], "restore-general-x4")
         self.assertEqual(preset["scale"], 4)
+        self.assertEqual(preset["restore_detail"], 1.0)
         self.assertFalse(preset["enable_color"])
         self.assertFalse(preset["enable_sharpen"])
         self.assertFalse(preset["enable_interpolation"])
@@ -62,23 +64,30 @@ class ProfilePresetTests(unittest.TestCase):
     def test_live_fast_also_avoids_anime_models(self) -> None:
         preset = get_profile_preset("fast", "live")
         self.assertEqual(preset["model"], "span-photo-x4")
+        self.assertEqual(get_profile_preset("quality", "live")["model"], "restore-natural-x4")
 
-    def test_animation_presets_use_modern_span_then_conservative_realcugan(self) -> None:
+    def test_animation_presets_use_span_preview_then_fidelity_restore(self) -> None:
+        # Real-CUGAN posterised CG/game footage (about 8 dB below Lanczos) and is
+        # no longer a default; it stays available under Advanced.
         for speed, model in (
             ("fast", "span-modern-animation-x2"),
-            ("balanced", "realcugan-se-x2-n1"),
-            ("quality", "realcugan-se-x2-n0"),
+            ("balanced", "restore-anime-x4"),
+            ("quality", "restore-anime-x4"),
         ):
             with self.subTest(speed=speed):
                 preset = get_profile_preset(speed, "animation")
                 self.assertEqual(preset["model"], model)
-                if speed != "fast":
-                    self.assertIn(model, REALCUGAN_MODEL_CONFIGS)
+                self.assertNotIn(preset["model"], REALCUGAN_MODEL_CONFIGS)
+        self.assertGreater(
+            get_profile_preset("quality", "animation")["restore_detail"],
+            get_profile_preset("balanced", "animation")["restore_detail"],
+        )
 
-    def test_restore_presets_use_srmd_or_realsr(self) -> None:
+    def test_restore_presets_use_srmd_preview_then_strong_restore(self) -> None:
         self.assertEqual(get_profile_preset("fast", "restore")["model"], "srmd-x2-n5")
-        self.assertEqual(get_profile_preset("balanced", "restore")["model"], "srmd-x4-n5")
-        self.assertEqual(get_profile_preset("quality", "restore")["model"], "realsr-df2k-jpeg")
+        self.assertEqual(get_profile_preset("balanced", "restore")["model"], "restore-strong-x4")
+        self.assertEqual(get_profile_preset("quality", "restore")["model"], "restore-strong-x4")
+        self.assertFalse(get_profile_preset("balanced", "restore")["enable_sharpen"])
         self.assertIn("srmd-x2-n5", SRMD_MODEL_CONFIGS)
 
     def test_presets_default_to_newer_rife(self) -> None:
@@ -109,10 +118,10 @@ class ProfilePresetTests(unittest.TestCase):
 
 class NvidiaCapabilityTests(unittest.TestCase):
     def test_app_downloads_the_current_verified_nvidia_pack(self) -> None:
-        self.assertIn("/v1.0.21/PixelForge-NVIDIA-Pack_1.0.21_windows_x64.zip", NVIDIA_PACK_URL)
+        self.assertIn("/v1.0.23/PixelForge-NVIDIA-Pack_1.0.23_windows_x64.zip", NVIDIA_PACK_URL)
         self.assertEqual(
             NVIDIA_PACK_SHA256,
-            "e420425e3a9a10859777747bc139acc9b58112ea34240dc85071a9a997c23ec0",
+            "09ba708d406ff677a7acf6625d20b631db074c3e262aa2de64e4d0a6a55216e4",
         )
 
     def test_supported_rtx_requires_current_driver_and_vram(self) -> None:
@@ -278,6 +287,8 @@ class EngineCatalogTests(unittest.TestCase):
         self.assertTrue((ROOT / "models-srmd" / "srmd_x4.bin").exists())
         self.assertTrue((ROOT / "rife-models" / "rife-v4.25").is_dir())
         self.assertTrue((ROOT / "onnx-models" / "4xSPANkendata_fp32.onnx").is_file())
+        for graph in ("restore-general-x4", "restore-natural-x4", "restore-strong-x4", "restore-anime-x4"):
+            self.assertTrue((ROOT / "onnx-models" / "restore" / f"{graph}.onnx").is_file(), graph)
 
     def test_release_build_pins_the_pack_before_building_the_app(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

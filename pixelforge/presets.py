@@ -1,13 +1,21 @@
 """Profile presets for PixelForge AI.
 
-Live/natural footage uses Real-ESRGAN / RealSR / SRMD.
-Anime uses Real-CUGAN (preferred) and animevideov3 fallbacks.
+v1.0.23: Balanced and Max Detail use the fidelity-restore engine (DirectML,
+Y'CbCr path).  The v1.0.22 defaults (RealSR DF2K, Real-CUGAN, SRMD) lost to a
+plain Lanczos resize once the benchmark's frame-alignment bug was fixed, and
+Real-CUGAN visibly posterised CG/game footage, so they remain available only as
+manual Advanced choices.
 """
 
 from __future__ import annotations
 
 MODEL_NATIVE_SCALES: dict[str, set[int]] = {
     "nvidia-rtx-vsr": {4},
+    # Fidelity restore graphs (network + source-anchored detail head).
+    "restore-general-x4": {4},
+    "restore-natural-x4": {4},
+    "restore-strong-x4": {4},
+    "restore-anime-x4": {4},
     "span-photo-x4": {4},
     "span-modern-animation-x2": {2},
     "realesrgan-x4plus": {4},
@@ -93,25 +101,26 @@ def get_profile_preset(speed_name: str, content_name: str) -> dict[str, object]:
     else:
         preset.update(image_format="png", encode_preset="medium", crf=16)
 
+    # Balanced/Max Detail choices and their detail strengths are gated by the
+    # matched-source GPU screen (see QUALITY_BENCHMARK.md).  Every one must beat
+    # Lanczos on VMAF *and* VMAF-NEG, so no profile wins by sharpening tricks.
     content_presets: dict[str, dict[str, tuple[str, int]]] = {
         "live": {
             "fast": ("span-photo-x4", 4),
-            "balanced": ("realsr-df2k", 4),
-            "quality": ("realsr-df2k", 4),
+            "balanced": ("restore-general-x4", 4),
+            "quality": ("restore-natural-x4", 4),
             "nvidia": ("nvidia-rtx-vsr", 4),
         },
-        # Real-CUGAN is the preferred free anime stack (better line/texture retention than waifu2x).
         "animation": {
             "fast": ("span-modern-animation-x2", 2),
-            "balanced": ("realcugan-se-x2-n1", 2),
-            "quality": ("realcugan-se-x2-n0", 2),
+            "balanced": ("restore-anime-x4", 4),
+            "quality": ("restore-anime-x4", 4),
             "nvidia": ("nvidia-rtx-vsr", 4),
         },
-        # SRMD for noisy/compressed sources; keep RealSR JPEG for max photo restore quality.
         "restore": {
             "fast": ("srmd-x2-n5", 2),
-            "balanced": ("srmd-x4-n5", 4),
-            "quality": ("realsr-df2k-jpeg", 4),
+            "balanced": ("restore-strong-x4", 4),
+            "quality": ("restore-strong-x4", 4),
             "nvidia": ("nvidia-rtx-vsr", 4),
         },
     }
@@ -125,6 +134,17 @@ def get_profile_preset(speed_name: str, content_name: str) -> dict[str, object]:
             "animation": "auto-standard",
             "restore": "auto-restore",
         }[content_name]
-    if content_name == "restore" and speed_name == "balanced":
-        preset.update(enable_sharpen=True, cas_strength=0.08, unsharp1=0.0, unsharp2=0.0)
+    # Detail strength per profile (-1 = the restore model's own default).
+    preset["restore_detail"] = RESTORE_DETAIL.get((content_name, speed_name), -1.0)
     return preset
+
+
+# Tested detail strengths for the fidelity-restore profiles.
+RESTORE_DETAIL: dict[tuple[str, str], float] = {
+    ("live", "balanced"): 1.0,
+    ("live", "quality"): 1.25,
+    ("animation", "balanced"): 1.25,
+    ("animation", "quality"): 1.5,
+    ("restore", "balanced"): 1.0,
+    ("restore", "quality"): 1.25,
+}

@@ -35,6 +35,11 @@ RIFE_MODEL_DETAILS = [
 
 # Rough relative cost multipliers vs realesrgan-x4plus @ 4x for ETA heuristics
 ENGINE_COST_FACTORS: dict[str, float] = {
+    # Fidelity restore graphs: compact network + fusion head (DirectML).
+    "restore-general-x4": 0.30,
+    "restore-natural-x4": 0.30,
+    "restore-strong-x4": 0.30,
+    "restore-anime-x4": 0.24,
     "span-photo-x4": 0.22,
     "span-modern-animation-x2": 0.18,
     "realcugan-se-x2-n0": 0.55,

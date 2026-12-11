@@ -34,7 +34,7 @@ $updated = [regex]::Replace(
 $updated = [regex]::Replace(
   $updated,
   $hashPattern,
-  "`$1$hash`$2",
+  "`${1}$hash`${2}",
   1
 )
 if ($updated -notmatch [regex]::Escape($urlFragment) -or $updated -notmatch [regex]::Escape($hash)) {

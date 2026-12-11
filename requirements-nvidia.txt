@@ -1,6 +1,10 @@
-# Optional NVIDIA RTX Video Super Resolution worker (not part of the universal app).
+# Optional NVIDIA RTX Video Super Resolution & CUDA ONNX worker (not part of the universal app).
 nvidia-vfx==0.1.0.1
 cupy-cuda12x==14.1.1
+onnxruntime-gpu>=1.32.0,<2
+nvidia-cublas>=13.0.0
+nvidia-cuda-runtime>=13.0.0
+nvidia-cudnn-cu13>=9.0.0
 numpy>=2.0.0,<2.6
 Pillow>=12.0.0,<13
 pyinstaller>=6.22.0,<7

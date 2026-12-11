@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "1.0.22"
+  [string]$Version = "1.0.23"
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,7 +7,7 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $root
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-  throw "Version must use semantic form such as 1.0.22"
+  throw "Version must use semantic form such as 1.0.23"
 }
 
 if (!(Test-Path ".venv")) {
@@ -30,6 +30,17 @@ $iconArg = @()
 $iconPath = Join-Path $root "assets\icons\pixelforge_app.ico"
 if (Test-Path $iconPath) {
   $iconArg = @("--icon", $iconPath)
+}
+
+# Research-only screening models (tools/screen_restore_models.py) must never ship.
+$screenDirs = @(Get-ChildItem -Path (Join-Path $root 'onnx-models') -Directory -Filter 'screen*' -ErrorAction SilentlyContinue)
+if ($screenDirs.Count -gt 0) {
+  throw "Remove research models in onnx-models\screen* before building a release (they are not shipped)."
+}
+foreach ($graph in @('restore-general-x4', 'restore-natural-x4', 'restore-strong-x4', 'restore-anime-x4')) {
+  if (!(Test-Path (Join-Path $root "onnx-models\restore\$graph.onnx"))) {
+    throw "Missing fidelity restore graph onnx-models\restore\$graph.onnx"
+  }
 }
 
 # PyInstaller's maintained hooks collect the NumPy and ONNX Runtime DLLs. Explicit

@@ -11,28 +11,37 @@ Local Windows video and image enhancement app using SPAN DirectML, Real-ESRGAN, 
 - Capability-gated NVIDIA RTX VSR Ultra profile with a verified optional engine download; AMD, Intel, and unsupported NVIDIA systems retain the standard three-profile UI
 - Stage-based ETA with hardware-aware estimation
 - Bounded-memory DirectML streaming with a single final encode; disk-backed checkpoint batches for directory-only NCNN/RIFE engines
-- Foolproof quality guard: automatic interlace correction, HDR/10-bit precision-safe routing, and confirmation for enlargement beyond a credible 4x detail-recovery range
+- Foolproof quality guard: idet-verified interlace detection with motion-compensated field reconstruction (no combing or window-row moiré), HDR/10-bit precision-safe routing, and confirmation for enlargement beyond a credible 4x detail-recovery range
 - H.264, HEVC 10-bit, AV1 10-bit, ProRes 422 HQ, image sequences, NVENC, multiple audio tracks, subtitles, chapters, and metadata preservation
 - Server-authoritative free-trial and purchased credits
 - Failure-safe render reservations: commit on valid output, return on cancel/failure
 - Direct in-app auto-update from GitHub Releases
 - Windows standalone EXE packaging
 
-## Engines (v1.0.22)
+## Engines (v1.0.23 — Fidelity Restore)
 
-| Content | Preferred free engine | Notes |
-|---|---|---|
-| People / camera | **SPAN Photo / RealSR DF2K** | Fast DirectML preview; quality-first RealSR final presets |
-| Anime / game | **ModernSpanimation / Real-CUGAN SE** | Fast current SPAN preview; conservative Real-CUGAN detail presets |
-| Old / noisy | **SRMD** (+ RealSR JPEG quality) | Fast denoise + restore |
-| Compatible NVIDIA RTX SDR | **NVIDIA VSR Ultra** (optional pack) | Measured speed/quality option; modes stay inside NVIDIA's valid operation combinations |
-| Frame interpolation | **RIFE v4.25** (recommended) | 4.22-lite for previews; 4.26 available as the newer optional model |
+| Content | Fast Preview | Balanced / Max Detail | Notes |
+|---|---|---|---|
+| People / camera | SPAN Photo | **Fidelity Restore general** / **natural (grain-preserving)** | Compression-aware Real-ESRGAN v3 network; tone and colour anchored to the source |
+| Anime / game / CG | ModernSpanimation | **Fidelity Restore anime** | Real-ESRGAN anime-video v3 network with the same fidelity head |
+| Old / noisy | SRMD | **Fidelity Restore strong** | Looser anchor so heavily compressed sources can be rebuilt |
+| Compatible NVIDIA RTX SDR | — | **NVIDIA VSR Ultra + fidelity head** (optional pack) | RTX output is re-anchored to the source tone/colour in Y'CbCr |
+| Frame interpolation | RIFE v4.25 (recommended) | | 4.22-lite for previews; 4.26 available as the newer optional model |
+
+**How Fidelity Restore works.** Frames are decoded as Y'CbCr and never round-trip
+through an FFmpeg RGB conversion. The network sees R'G'B' we convert with explicit
+coefficients; a fused ONNX head then keeps the source's low frequencies (tone,
+colour, super-whites/blacks, large shapes) via an exact Lanczos-3 anchor and adds
+only the network's texture/edge detail at a tested strength. The result goes to the
+encoder as 16-bit 4:4:4, so 8-bit and 10-bit/HDR sources share one precision-safe path.
+RealSR, Real-CUGAN, SRMD, Waifu2x and Real-ESRGAN NCNN engines remain available under
+Advanced Options; they are no longer defaults (see `QUALITY_BENCHMARK.md`).
 
 ## Recommended First Run
 
 - A first-run picker asks **People / camera**, **Anime / game**, or **Old / noisy**.
-- Default Balanced + People/camera uses **RealSR DF2K** after the local preset benchmark.
-- Anime profiles use ModernSpanimation or Real-CUGAN; restore profiles use SRMD or RealSR JPEG.
+- Default Balanced + People/camera uses **Fidelity Restore general** after the frame-aligned benchmark.
+- Anime profiles use ModernSpanimation (preview) or Fidelity Restore anime; restore profiles use SRMD (preview) or Fidelity Restore strong.
 - Choose the delivery target rather than an engine scale; PixelForge resolves the internal native model pass and final dimensions.
 - Choose **Keep source** or **Smooth 60 FPS** independently of the enhancement profile. Sources already near 60 FPS are preserved without unnecessary interpolation.
 - The compare view shows three actual source frame numbers and defaults to a fast detail crop. Still frames do not represent interpolated motion.

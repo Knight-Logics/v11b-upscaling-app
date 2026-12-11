@@ -108,6 +108,20 @@ class KnightAccountClient:
     def register_or_login(self, email: str) -> dict:
         return self._post("register_or_login", {"email": str(email or "").strip().lower()})
 
+    def request_code(self, email: str) -> dict:
+        """Request a one-time email verification code via the unified Knight Account Worker."""
+        return self._post("request_code", {"email": str(email or "").strip().lower()})
+
+    def verify_code(self, email: str, code: str) -> dict:
+        """Verify an email OTP code and obtain a Knight Account session token."""
+        return self._post(
+            "verify_code",
+            {
+                "email": str(email or "").strip().lower(),
+                "code": str(code or "").strip(),
+            },
+        )
+
     def get_status(self, token: str = "", email: str = "") -> dict:
         return self._post("status", {"token": token, "email": email})
 

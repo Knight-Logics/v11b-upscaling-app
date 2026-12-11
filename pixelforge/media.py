@@ -126,8 +126,49 @@ def available_ffmpeg_encoders() -> set[str]:
         encoding="utf-8",
         errors="replace",
         stderr=subprocess.STDOUT,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     return {line.split()[1] for line in output.splitlines() if len(line.split()) >= 2 and line.startswith(" ")}
+
+
+CUDA_HWACCEL_CODECS: frozenset[str] = frozenset({"h264", "hevc", "av1", "vp9", "mpeg2video"})
+
+
+def available_ffmpeg_hwaccels() -> set[str]:
+    """Return FFmpeg hardware acceleration backends reported by ``ffmpeg -hwaccels``."""
+    try:
+        output = subprocess.check_output(
+            ["ffmpeg", "-hide_banner", "-hwaccels"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    hwaccels: set[str] = set()
+    for raw in output.splitlines():
+        token = raw.strip().lower()
+        if not token or token.endswith(":") or " " in token:
+            continue
+        hwaccels.add(token)
+    return hwaccels
+
+
+def video_decode_hwaccel_args(
+    source: MediaProperties,
+    hwaccels: set[str],
+    prefer_hardware: bool = True,
+) -> list[str]:
+    """Return FFmpeg input hwaccel flags for supported codecs, or [] for CPU decode."""
+    if not prefer_hardware:
+        return []
+    normalized_hwaccels = {str(item).strip().lower() for item in hwaccels}
+    codec = str(source.video_codec or "").strip().lower()
+    if "cuda" in normalized_hwaccels and codec in CUDA_HWACCEL_CODECS:
+        return ["-hwaccel", "cuda"]
+    return []
 
 
 def video_encode_args(

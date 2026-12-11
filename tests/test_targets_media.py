@@ -77,7 +77,8 @@ class QualityGuardTests(unittest.TestCase):
             target_width=3840,
             target_height=2160,
         )
-        self.assertEqual((assessment.precision_model, assessment.precision_scale), ("span-photo-x4", 4))
+        # The fidelity-restore graphs take 16-bit Y'CbCr straight through FP32 inference.
+        self.assertEqual((assessment.precision_model, assessment.precision_scale), ("restore-general-x4", 4))
         self.assertFalse(assessment.requires_extreme_scale_confirmation)
 
     def test_animation_hdr_uses_animation_precision_model(self) -> None:
@@ -91,7 +92,7 @@ class QualityGuardTests(unittest.TestCase):
             target_width=2560,
             target_height=1440,
         )
-        self.assertEqual((assessment.precision_model, assessment.precision_scale), ("span-modern-animation-x2", 2))
+        self.assertEqual((assessment.precision_model, assessment.precision_scale), ("restore-anime-x4", 4))
 
     def test_extreme_enlargement_requires_confirmation(self) -> None:
         source = MediaProperties(640, 360, "yuv420p", "bt709", "bt709", "bt709", "h264", 1, 0, 0, 0)

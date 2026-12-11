@@ -26,9 +26,9 @@ NVIDIA_MIN_WINDOWS_DRIVER = (570, 65)
 NVIDIA_PACK_VERSION = "0.1.0.1"
 NVIDIA_PACK_URL = (
     "https://github.com/Knight-Logics/v11b-upscaling-app/releases/download/"
-    "v1.0.21/PixelForge-NVIDIA-Pack_1.0.21_windows_x64.zip"
+    "v1.0.23/PixelForge-NVIDIA-Pack_1.0.23_windows_x64.zip"
 )
-NVIDIA_PACK_SHA256 = "e420425e3a9a10859777747bc139acc9b58112ea34240dc85071a9a997c23ec0"
+NVIDIA_PACK_SHA256 = "09ba708d406ff677a7acf6625d20b631db074c3e262aa2de64e4d0a6a55216e4"
 
 
 @dataclass(frozen=True)
@@ -141,6 +141,80 @@ def discover_nvidia_worker(app_dir: Path, data_dir: Path) -> NvidiaWorker | None
 
 def nvidia_worker_command(worker: NvidiaWorker, arguments: Sequence[str]) -> list[str]:
     return [*worker.command, *[str(value) for value in arguments]]
+
+
+def build_restore_worker_args(
+    model_path: Path,
+    width: int,
+    height: int,
+    *,
+    scale: int = 4,
+    matrix: str = "bt709",
+    detail: float = 1.0,
+    chroma_mix: float = 0.5,
+    tile_size: int = 512,
+    context: int = 24,
+    high_bit: bool = False,
+) -> list[str]:
+    """Build CLI flags for ``nvidia_worker.py --mode restore``."""
+    return [
+        "--mode", "restore",
+        "--model", str(model_path),
+        "--width", str(int(width)),
+        "--height", str(int(height)),
+        "--scale", str(int(scale)),
+        "--matrix", str(matrix),
+        "--detail", f"{float(detail):.6f}",
+        "--chroma-mix", f"{float(chroma_mix):.6f}",
+        "--tile-size", str(int(tile_size)),
+        "--context", str(int(context)),
+        "--high-bit", "1" if high_bit else "0",
+    ]
+
+
+def build_vsr_worker_args(
+    width: int,
+    height: int,
+    output_width: int,
+    output_height: int,
+    quality: str,
+    *,
+    fuse_head: Path | None = None,
+    matrix: str = "bt709",
+    detail: float = 1.0,
+    chroma_mix: float = 0.5,
+) -> list[str]:
+    """Build CLI flags for ``nvidia_worker.py --mode vsr`` with optional in-worker fusion."""
+    args = [
+        "--width", str(int(width)),
+        "--height", str(int(height)),
+        "--output-width", str(int(output_width)),
+        "--output-height", str(int(output_height)),
+        "--quality", str(quality),
+    ]
+    if fuse_head is not None:
+        args.extend([
+            "--fuse-head", str(fuse_head),
+            "--matrix", str(matrix),
+            "--detail", f"{float(detail):.6f}",
+            "--chroma-mix", f"{float(chroma_mix):.6f}",
+        ])
+    return args
+
+
+def nvidia_worker_supports_cuda_restore(worker: NvidiaWorker | None) -> bool:
+    """Fast check whether the discovered NVIDIA worker bundles ONNX Runtime CUDA."""
+    if worker is None or not worker.command:
+        return False
+    exe = Path(worker.command[0])
+    # Packaged --onedir worker: _internal/onnxruntime/capi/onnxruntime_providers_cuda.dll
+    candidates = [
+        exe.parent / "_internal" / "onnxruntime" / "capi" / "onnxruntime_providers_cuda.dll",
+        exe.parent / "onnxruntime" / "capi" / "onnxruntime_providers_cuda.dll",
+        # Isolated development venv: .venv-nvidia/Scripts/python.exe -> ../Lib/site-packages/...
+        exe.parent.parent / "Lib" / "site-packages" / "onnxruntime" / "capi" / "onnxruntime_providers_cuda.dll",
+    ]
+    return any(path.is_file() for path in candidates)
 
 
 def frame_rate_choice(choice: str, source_fps: float) -> tuple[bool, int]:
